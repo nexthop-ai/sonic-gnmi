@@ -210,6 +210,110 @@ func (cs *clientSubscription) NewInstance(ctx context.Context) error {
 	return nil
 }
 
+<<<<<<< HEAD
+=======
+// retryLater builds the instance again after RetryInterval when its data
+// source could not be opened. Some of those errors clear on their own (a
+// database that does not answer yet at boot); others, such as a mistyped
+// target, last until the entry is edited, and are retried at the same pace,
+// with the reason in the log. It gives up once the entry has been replaced or
+// removed, or the instance cancelled.
+func (cs *clientSubscription) retryLater(ctx context.Context) {
+	time.AfterFunc(cs.cfg.RetryInterval, func() {
+		configMu.Lock()
+		defer configMu.Unlock()
+		if ctx.Err() == nil && ClientSubscriptionNameMap[cs.name] == cs {
+			cs.NewInstance(ctx, cs.cfg)
+		}
+	})
+}
+
+// serving reports whether the instance runs, as opposed to waiting for its
+// destination group or its data source. dc is set only where NewInstance
+// starts publishRun. Every teardown replaces or removes the entry: a group
+// delete re-registers its subscriptions as copies that wait for the group.
+// So for the entry in ClientSubscriptionNameMap a set dc means a running
+// instance.
+func (cs *clientSubscription) serving() bool {
+	cs.cMu.Lock()
+	defer cs.cMu.Unlock()
+	return cs.dc != nil
+}
+
+// openSource opens the entry's data source and, for the YANG tree or
+// OTHERS, sets the subscription list its StreamRun is given.
+func (cs *clientSubscription) openSource(ctx context.Context) (sdc.Client, error) {
+	target := cs.prefix.GetTarget()
+	// The data client may rewrite the paths it is given (module prefixes,
+	// wildcard keys), and an instance re-created on a group or Global edit
+	// opens its source from the entry's paths again, so it gets a copy.
+	paths := clonePaths(cs.paths)
+	var dc sdc.Client
+	var err error
+	// The parser refuses every other backend but a database.
+	switch cs.backend() {
+	case common_utils.BackendHost:
+		dc, err = sdc.NewNonDbClient(paths, cs.prefix)
+		cs.subList = streamList(cs.prefix, paths, gpb.SubscriptionMode_SAMPLE, cs.interval, cs.cfg.Encoding)
+	case common_utils.BackendYANG:
+		dc, err = sdc.NewTranslClient(cs.prefix, paths, ctx, nil, sdc.TranslWildcardOption{})
+		cs.subList = streamList(cs.prefix, paths, gpb.SubscriptionMode_TARGET_DEFINED, 0, cs.cfg.Encoding)
+		if err != nil {
+			// translib ends its path errors with ": ".
+			msg := strings.TrimRight(err.Error(), ": ")
+			if !common_utils.NamesYANGTree(target) {
+				msg += fmt.Sprintf(" (target %q is not a database target, so it was read as a YANG-tree target)", target)
+			}
+			err = errors.New(msg)
+		}
+	default:
+		dc, err = sdc.NewDbClient(paths, cs.prefix)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the data source for target %s: %v", target, err)
+	}
+	return dc, nil
+}
+
+// clonePaths copies paths deeply.
+func clonePaths(paths []*gpb.Path) []*gpb.Path {
+	out := make([]*gpb.Path, len(paths))
+	for i, p := range paths {
+		out[i] = proto.Clone(p).(*gpb.Path)
+	}
+	return out
+}
+
+// streamList is the subscription list a stream passes to its data client,
+// as a dial-in Subscribe would: every path in the given mode, sampled every
+// interval (0 leaves the interval to the target). The paths must be the
+// ones the data client was built with, since it looks them up by pointer.
+func streamList(prefix *gpb.Path, paths []*gpb.Path, mode gpb.SubscriptionMode, interval time.Duration, enc gpb.Encoding) *gpb.SubscriptionList {
+	subs := make([]*gpb.Subscription, len(paths))
+	for i, p := range paths {
+		subs[i] = &gpb.Subscription{Path: p, Mode: mode, SampleInterval: uint64(interval)}
+	}
+	return &gpb.SubscriptionList{Prefix: prefix, Subscription: subs, Mode: gpb.SubscriptionList_STREAM, Encoding: enc}
+}
+
+// refusedError is a stream ended by the data client refusing the entry's
+// subscription list. A retry would be refused the same way.
+type refusedError struct{ msg string }
+
+func (e refusedError) Error() string { return e.msg }
+
+// sourceError reports why the entry's data source cannot be opened, and
+// closes it again when it can.
+func (cs *clientSubscription) sourceError(ctx context.Context) error {
+	dc, err := cs.openSource(ctx)
+	if err != nil {
+		return err
+	}
+	dc.Close()
+	return nil
+}
+
+>>>>>>> 1271e5b (NOS-20599: [dialout_client] Pick the data client with the server's ResolveBackend (#441))
 // send runs until process Queue returns an error.
 func (cs *clientSubscription) send(stream spb.GNMIDialOut_PublishClient) error {
 	for {
@@ -227,6 +331,19 @@ func (cs *clientSubscription) send(stream spb.GNMIDialOut_PublishClient) error {
 
 		var resp *gpb.SubscribeResponse
 		switch v := items[0].(type) {
+<<<<<<< HEAD
+=======
+		case sdc.RequestFatal:
+			// The data client cannot serve an entry of the subscription
+			// list, such as a YANG-tree path translib will not subscribe.
+			// That is a mistake in the entry, not a data source failure, so
+			// it counts as failed_other. The stream is stopped, not retried.
+			_, err = sdc.ValToResp(v.Value)
+			if ctx.Err() == nil && stateOnFailure(cs, substate.CauseRequest, err) {
+				cs.errors.Add(1)
+			}
+			return shownError{refusedError{err.Error()}}
+>>>>>>> 1271e5b (NOS-20599: [dialout_client] Pick the data client with the server's ResolveBackend (#441))
 		case sdc.Value:
 			if resp, err = sdc.ValToResp(v); err != nil {
 				cs.errors++
@@ -427,11 +544,25 @@ restart: //Remote server might go down, in that case we restart with next destin
 
 	// Subscription group
 	Key         = TELEMETRY_CLIENT|Subscription_<name>
+<<<<<<< HEAD
 	path_target = DbName
 	paths       = PATH1,PATH2        ;PATH separated by ","
 	dst_group   = <name>      ; // name of DestinationGroup
 	report_type = "periodic" / "stream" / "once"
 	report_interval = 1*8DIGIT      ; In millisecond,
+=======
+	                                  ; <name> may not hold the STATE_DB key separator,
+	                                  ; which splits its STATE_DB row key
+	path_target = DbName / "OTHERS" / YangTarget   ; required; resolved as a dial-in
+	                                  ; Subscribe with no origin resolves its target
+	paths       = PATH1,PATH2         ; required; PATH separated by ","
+	dst_group   = <name>              ; required; name of DestinationGroup
+	report_type = "periodic" / "stream"   ; periodic by default
+	report_interval = 1*8DIGIT      ; In millisecond, 1-99999999, 5000 by default.
+	                                ; periodic: the pause between dumps of all paths.
+	                                ; stream to OTHERS: the sampling interval, 1000 or more.
+	                                ; stream to the YANG tree or a database: not used.
+>>>>>>> 1271e5b (NOS-20599: [dialout_client] Pick the data client with the server's ResolveBackend (#441))
 
 	The sonic-telemetry_client YANG model declares the list key as "prefix name",
 	so YANG-validated tooling (config replace, GCU, golden config) spells the same
@@ -636,10 +767,30 @@ func processTelemetryClientConfig(ctx context.Context, redisDb *redis.Client, ke
 					log.V(2).Infof("Invalid field %v value %v", field, value)
 					return fmt.Errorf("Invalid field %v value %v", field, value)
 				}
+<<<<<<< HEAD
 			}
 			log.V(2).Infof("New clientSubscription %v", cs)
 			if cs.destGroupName == "" {
 				// not destination configured, just return
+=======
+				if cs.destGroupName == "" {
+					return fmt.Errorf("no destination group configured")
+				}
+				if cs.prefix.GetTarget() == "" {
+					return fmt.Errorf("no path_target configured")
+				}
+				if len(cs.paths) == 0 {
+					return fmt.Errorf("no paths configured")
+				}
+				// A stream to OTHERS is sampled every report_interval, and its
+				// data client refuses to sample faster than MinSampleInterval.
+				if cs.reportType == Stream && cs.backend() == common_utils.BackendHost && cs.interval < sdc.MinSampleInterval {
+					return fmt.Errorf("a stream to OTHERS is sampled every report_interval, which cannot be less than %v", sdc.MinSampleInterval)
+				}
+				if b := cs.backend(); b.Rejected() || b == common_utils.BackendEvents {
+					return fmt.Errorf("path_target %q is not served by dial-out", cs.prefix.GetTarget())
+				}
+>>>>>>> 1271e5b (NOS-20599: [dialout_client] Pick the data client with the server's ResolveBackend (#441))
 				return nil
 			}
 
