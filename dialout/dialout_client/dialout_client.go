@@ -68,15 +68,21 @@ var (
 		"stream":   Stream,
 	}
 	clientCfg *ClientConfig
-	// Global mutex for protecting the config data
+	// Global mutex for protecting the config data. Lock order: configMu,
+	// then nameMapMu, then a subscription's cMu or connMu; never the reverse.
 	configMu sync.Mutex
 
 	// Each Destination group may have more than one Destinations
 	// Only one destination will be used at one time
 	destGrpNameMap = make(map[string][]Destination)
 
-	// For finding clientSubscription quickly
+	// For finding clientSubscription quickly. A write holds configMu and
+	// nameMapMu (setEntry and dropEntry take the second), so a read needs
+	// either: the config path reads under configMu, the state publisher
+	// under nameMapMu, because a config change holds configMu while it opens
+	// a data source. A test with no config path running may skip configMu.
 	ClientSubscriptionNameMap = make(map[string]*clientSubscription)
+	nameMapMu                 sync.Mutex
 
 	// map for storing name of clientSubscription which are users of the destination group
 	DestGrp2ClientSubMap = make(map[string][]string)
@@ -170,9 +176,19 @@ func (cs *clientSubscription) Close() {
 	log.V(2).Infof("Closed %v", cs)
 }
 
+<<<<<<< HEAD
 func (cs *clientSubscription) NewInstance(ctx context.Context) error {
 	cs.cMu.Lock()
 	defer cs.cMu.Unlock()
+=======
+// NewInstance starts the instance with cfg, the client configuration it
+// keeps for its whole life, so a later Global edit does not race it. The
+// caller holds configMu, and the instance has no publishRun yet. cMu is not
+// held while the data source opens, which can be slow: the state
+// publisher takes cMu to read the queue depth.
+func (cs *clientSubscription) NewInstance(ctx context.Context, cfg ClientConfig) error {
+	cs.cfg = cfg
+>>>>>>> 6a819e8 (NOS-24319: [dialout_client] Keep the state publisher off configMu while a data source opens (#440))
 
 	if cs.destGroupName == "" {
 		log.V(2).Infof("Destination group is not set for %v", cs)
@@ -204,7 +220,9 @@ func (cs *clientSubscription) NewInstance(ctx context.Context) error {
 		log.V(1).Infof("Connection to DB for %v failed: %v", *cs, err)
 		return fmt.Errorf("Connection to DB for %v failed: %v", *cs, err)
 	}
+	cs.cMu.Lock()
 	cs.dc = dc
+	cs.cMu.Unlock()
 	go publishRun(ctx, cs, dests)
 	log.V(2).Infof("publishRun for %v with destination %v", cs, dests)
 	return nil
@@ -459,12 +477,54 @@ func setupDestGroupClients(ctx context.Context, destGroupName string) {
 			// Create a copy of Client subscription, existing one might be closing, don't interfere with it.
 			cs := *ClientSubscriptionNameMap[name]
 			log.V(2).Infof("NewInstance with destGroup change for %s to %s", name, destGroupName)
+<<<<<<< HEAD
 			cs.NewInstance(ctx)
 			ClientSubscriptionNameMap[name] = &cs
+=======
+			if err := cs.NewInstance(cctx, *clientCfg); err != nil {
+				log.V(1).Infof("Subscription %v is registered but not started: %v", name, err)
+			}
+			setEntry(cs)
+>>>>>>> 6a819e8 (NOS-24319: [dialout_client] Keep the state publisher off configMu while a data source opens (#440))
 		}
 	}
 }
 
+<<<<<<< HEAD
+=======
+// unregisterSubscription forgets a closed subscription: it leaves its group's
+// user list and the name map.
+func unregisterSubscription(cs *clientSubscription) {
+	names := DestGrp2ClientSubMap[cs.destGroupName]
+	for i, n := range names {
+		if n == cs.name {
+			names = append(names[:i], names[i+1:]...)
+			break
+		}
+	}
+	if len(names) == 0 {
+		delete(DestGrp2ClientSubMap, cs.destGroupName)
+	} else {
+		DestGrp2ClientSubMap[cs.destGroupName] = names
+	}
+	dropEntry(cs.name)
+}
+
+// setEntry and dropEntry write ClientSubscriptionNameMap and take nameMapMu
+// themselves. Outside tests the caller holds configMu.
+func setEntry(cs *clientSubscription) {
+	nameMapMu.Lock()
+	ClientSubscriptionNameMap[cs.name] = cs
+	nameMapMu.Unlock()
+}
+
+func dropEntry(name string) {
+	nameMapMu.Lock()
+	delete(ClientSubscriptionNameMap, name)
+	nameMapMu.Unlock()
+}
+
+>>>>>>> 6a819e8 (NOS-24319: [dialout_client] Keep the state publisher off configMu while a data source opens (#440))
 // matchRowPrefix matches a TELEMETRY_CLIENT row key against a row type and returns
 // the row name. The historical spelling joins the row type and the name with "_"
 // (DestinationGroup_HS); the YANG model declares key "prefix name", so config
@@ -643,12 +703,24 @@ func processTelemetryClientConfig(ctx context.Context, redisDb *redis.Client, ke
 				return nil
 			}
 
+<<<<<<< HEAD
 			var found bool
 			for _, na := range DestGrp2ClientSubMap[cs.destGroupName] {
 				if na == cs.name {
 					found = true
 					break
 				}
+=======
+			DestGrp2ClientSubMap[cs.destGroupName] = append(DestGrp2ClientSubMap[cs.destGroupName], cs.name)
+			kept = true
+			setEntry(&cs)
+			stateOnConfigured(&cs)
+			log.V(2).Infof("NewInstance with Subscription change for %s to %s", cs.name, cs.destGroupName)
+			if err := cs.NewInstance(ctx, *clientCfg); err != nil {
+				// The row stays registered: a group that does not exist
+				// yet starts it when its row arrives.
+				log.V(1).Infof("Subscription %v is registered but not started: %v", cs.name, err)
+>>>>>>> 6a819e8 (NOS-24319: [dialout_client] Keep the state publisher off configMu while a data source opens (#440))
 			}
 			if !found {
 				// Add this clientSubscription to the user list of Destination group
@@ -662,6 +734,33 @@ func processTelemetryClientConfig(ctx context.Context, redisDb *redis.Client, ke
 	return nil
 }
 
+<<<<<<< HEAD
+=======
+// resetClientSubscriptions stops every running instance and empties the
+// configuration tables.
+func resetClientSubscriptions() {
+	configMu.Lock()
+	defer configMu.Unlock()
+	resetLocked()
+}
+
+// resetLocked is resetClientSubscriptions with configMu held.
+func resetLocked() {
+	for name, cs := range ClientSubscriptionNameMap {
+		if cs == nil {
+			continue
+		}
+		retireThenClose(cs, func(c *clientSubscription) { c.retireNow() })
+		dropEntry(name)
+	}
+	DestGrp2ClientSubMap = map[string][]string{}
+	destGrpNameMap = map[string][]Destination{}
+	for name := range editRetry {
+		stopEditRetry(name)
+	}
+}
+
+>>>>>>> 6a819e8 (NOS-24319: [dialout_client] Keep the state publisher off configMu while a data source opens (#440))
 // read configDB data for telemetry client and start publishing service for client subscription
 func DialOutRun(ctx context.Context, ccfg *ClientConfig) error {
 	clientCfg = ccfg
